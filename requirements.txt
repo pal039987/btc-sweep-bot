@@ -1,7 +1,5 @@
 flask
 requests
-pandas
 numpy
-lightgbm
+pandas
 scikit-learn
-joblib
