@@ -1,188 +1,272 @@
 import os
 import time
 import threading
-import xml.etree.ElementTree as ET
 import requests
 import numpy as np
 import pandas as pd
-import joblib
 from flask import Flask
+from sklearn.ensemble import HistGradientBoostingClassifier
 
-# --- Config (Render Environment Variables se aayega) ---
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")  # Optional: Live News Sentiment ke liye
-CONF_THRESHOLD = float(os.getenv("CONF_THRESHOLD", "0.35"))
+# ================= CONFIG =================
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "9286595654:AAGQcpSJxwlesIilIVg0io9CDDY6F5eHiS8")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "1914902631")
 
-# --- Load Saved AI Model ---
-bundle = joblib.load("btc_5m_active_sweep_model.pkl")
-MODEL = bundle["model"]
-FEATURES = bundle["features"]
-MIN_SL_PCT = bundle.get("min_sl_pct", 0.0025)
+# Top Performing Pairs & Timeframes from Backtest
+TARGETS = [
+    ("SOLUSDT", "1h"),
+    ("ETHUSDT", "2h"),
+    ("ETHUSDT", "1h"),
+    ("ETHUSDT", "4h"),
+    ("SOLUSDT", "15m"),
+    ("BTCUSDT", "1h"),
+]
+
+RR_TARGET = 2.0
+THRESHOLD = 0.55
+TRAIN_CANDLES = 3000      # Startup fast rakhne ke liye 3000 candles
+RETRAIN_HOURS = 24        # Har 24 ghante mein models fresh data par retrain honge
+SCAN_INTERVAL_SEC = 60    # Har 60 sec mein check karega ki nayi candle close hui ya nahi
+
+FEATURE_COLS = [
+    "rsi", "atr_ratio", "body_ratio", "upper_wick", "lower_wick", "vol_ratio",
+    "dist_ema50", "dist_ema200", "trend_htf", "hour", "dayofweek", "in_killzone", "sweep_depth"
+]
 
 app = Flask(__name__)
+bot_status = {"state": "Starting...", "models_ready": 0, "last_scan": "Never"}
 
-@app.route("/")
-def home():
-    return "BTC 5m Liquidity Sweep Bot is Running 24/7!", 200
-
-
-def send_telegram(msg: str):
-    if not TELEGRAM_TOKEN or not CHAT_ID:
-        print("[WARN] Telegram Token/Chat ID missing:\n", msg)
+# ================= TELEGRAM =================
+def send_telegram(msg):
+    if not TELEGRAM_TOKEN or "YOUR_BOT_TOKEN" in TELEGRAM_TOKEN:
+        print("⚠️ Telegram token missing:", msg)
         return
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     try:
-        requests.post(url, json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "HTML"}, timeout=10)
+        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+        requests.post(url, json={
+            "chat_id": TELEGRAM_CHAT_ID,
+            "text": msg,
+            "parse_mode": "HTML"
+        }, timeout=10)
     except Exception as e:
-        print("Telegram Error:", e)
+        print(f"Telegram Error: {e}")
 
-
-def get_news_sentiment(direction_str: str) -> str:
-    """Signal aane par hi CoinDesk RSS + Gemini se live BTC news check karega."""
-    if not GEMINI_API_KEY:
-        return "News Filter: Off (Add GEMINI_API_KEY to enable)"
-    try:
-        rss = requests.get("https://www.coindesk.com/arc/outboundfeeds/rss/", timeout=8)
-        root = ET.fromstring(rss.content)
-        headlines = [item.find("title").text for item in root.findall(".//item")[:5] if item.find("title") is not None]
-        if not headlines:
-            return "News: No recent headlines"
-
-        prompt = (
-            f"A BTC/USDT 5m {direction_str} Liquidity Sweep setup just triggered. "
-            f"Read these latest crypto headlines and reply in 2 short lines:\n"
-            f"Line 1: Sentiment (Bullish / Bearish / Neutral) + Spike Risk (Low / High)\n"
-            f"Line 2: 1-sentence summary of the biggest BTC impact.\n\n"
-            + "\n".join(f"- {h}" for h in headlines)
-        )
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-        res = requests.post(url, json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=12).json()
-        return res["candidates"][0]["content"]["parts"][0]["text"].strip()
-    except Exception as e:
-        return f"News Check Skipped ({e})"
-
-
-def fetch_btc_5m(limit=400) -> pd.DataFrame:
-    # data-api.binance.vision Render US/EU servers par geo-block nahi hota
+# ================= DATA FETCH =================
+def fetch_candles(symbol, interval, total=300):
     url = "https://data-api.binance.vision/api/v3/klines"
-    params = {"symbol": "BTCUSDT", "interval": "5m", "limit": limit}
-    data = requests.get(url, params=params, timeout=10).json()
-    cols = ["open_time", "open", "high", "low", "close", "volume", "close_time",
-            "quote_vol", "trades", "taker_buy_vol", "taker_buy_quote", "ignore"]
-    df = pd.DataFrame(data, columns=cols)
-    df["timestamp"] = pd.to_datetime(df["open_time"], unit="ms")
-    for c in ["open", "high", "low", "close", "volume", "taker_buy_vol"]:
-        df[c] = df[c].astype(float)
-    return df
+    all_data = []
+    end_time = None
 
+    while len(all_data) < total:
+        limit = min(1000, total - len(all_data))
+        params = {"symbol": symbol, "interval": interval, "limit": limit}
+        if end_time:
+            params["endTime"] = end_time
+        try:
+            r = requests.get(url, params=params, timeout=15)
+            if r.status_code != 200:
+                break
+            data = r.json()
+            if not data:
+                break
+            all_data = data + all_data
+            end_time = data[0][0] - 1
+            if len(data) < limit:
+                break
+            time.sleep(0.1)
+        except Exception as e:
+            print(f"Fetch error {symbol} {interval}: {e}")
+            break
 
-def compute_features(df: pd.DataFrame) -> pd.DataFrame:
-    df["ema9"] = df["close"].ewm(span=9, adjust=False).mean()
-    df["ema15"] = df["close"].ewm(span=15, adjust=False).mean()
-    df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
-    df["ema9_slope"] = df["ema9"].pct_change(3) * 100
-    df["ema_gap"] = (df["ema9"] - df["ema15"]) / df["close"] * 100
+    if len(all_data) < 250:
+        return None
 
-    prev_c = df["close"].shift(1)
+    df = pd.DataFrame(all_data, columns=[
+        "time", "open", "high", "low", "close", "volume",
+        "close_time", "qav", "trades", "tbbav", "tbqav", "ignore"
+    ])
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = df[col].astype(float)
+    df["datetime"] = pd.to_datetime(df["time"], unit="ms")
+    return df.drop_duplicates("time").reset_index(drop=True)
+
+# ================= FEATURES =================
+def add_features(df):
+    df = df.copy()
+    df["ema20"] = df["close"].ewm(span=20).mean()
+    df["ema50"] = df["close"].ewm(span=50).mean()
+    df["ema200"] = df["close"].ewm(span=200).mean()
+
     tr = pd.concat([
         df["high"] - df["low"],
-        (df["high"] - prev_c).abs(),
-        (df["low"] - prev_c).abs()
+        (df["high"] - df["close"].shift()).abs(),
+        (df["low"] - df["close"].shift()).abs()
     ], axis=1).max(axis=1)
-    df["atr"] = tr.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+    df["atr"] = tr.rolling(14).mean()
+    df["atr_ratio"] = df["atr"] / (df["atr"].rolling(50).mean() + 1e-9)
 
     delta = df["close"].diff()
-    ag = delta.clip(lower=0).ewm(alpha=1/14, min_periods=14, adjust=False).mean()
-    al = (-delta).clip(lower=0).ewm(alpha=1/14, min_periods=14, adjust=False).mean()
-    df["rsi"] = 100 - (100 / (1 + (ag / (al + 1e-9))))
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    df["rsi"] = 100 - (100 / (1 + gain / (loss + 1e-9)))
 
-    df["vol_spike"] = df["volume"] / (df["volume"].rolling(20).mean() + 1e-9)
-    df["taker_buy_ratio"] = df["taker_buy_vol"] / (df["volume"] + 1e-9)
-
-    cr = (df["high"] - df["low"]) + 1e-9
-    df["body_ratio"] = (df["close"] - df["open"]).abs() / cr
-    df["lower_wick_ratio"] = (df[["open", "close"]].min(axis=1) - df["low"]) / cr
-    df["upper_wick_ratio"] = (df["high"] - df[["open", "close"]].max(axis=1)) / cr
-
-    df["trend_1h"] = (df["close"] > df["close"].ewm(span=240, adjust=False).mean()).astype(int)
-    df["trend_4h"] = (df["close"] > df["close"].ewm(span=960, adjust=False).mean()).astype(int)
+    rng = (df["high"] - df["low"]).replace(0, 1e-9)
+    df["body_ratio"] = (df["close"] - df["open"]).abs() / rng
+    df["upper_wick"] = (df["high"] - df[["open", "close"]].max(axis=1)) / rng
+    df["lower_wick"] = (df[["open", "close"]].min(axis=1) - df["low"]) / rng
+    df["vol_ratio"] = df["volume"] / (df["volume"].rolling(20).mean() + 1e-9)
     df["dist_ema50"] = (df["close"] - df["ema50"]) / (df["atr"] + 1e-9)
-    df["hour"] = df["timestamp"].dt.hour
+    df["dist_ema200"] = (df["close"] - df["ema200"]) / (df["atr"] + 1e-9)
+    df["trend_htf"] = np.where(df["ema50"] > df["ema200"], 1, -1)
+    df["hour"] = df["datetime"].dt.hour
+    df["dayofweek"] = df["datetime"].dt.day_of_week
+    df["in_killzone"] = df["hour"].isin([7, 8, 9, 10, 13, 14, 15, 16]).astype(int)
 
-    prev_low = df["low"].shift(1).rolling(20).min()
-    prev_high = df["high"].shift(1).rolling(20).max()
+    df["prev_high_20"] = df["high"].rolling(20).max().shift(1)
+    df["prev_low_20"] = df["low"].rolling(20).min().shift(1)
 
-    df["setup_long"] = (
-        (df["low"] < prev_low) & (df["close"] > prev_low) &
-        (df["lower_wick_ratio"] > 0.40) & (df["vol_spike"] > 1.2)
-    ).astype(int)
-
-    df["setup_short"] = (
-        (df["high"] > prev_high) & (df["close"] < prev_high) &
-        (df["upper_wick_ratio"] > 0.40) & (df["vol_spike"] > 1.2)
-    ).astype(int)
-
-    df["direction"] = np.where(df["setup_long"] == 1, 1, np.where(df["setup_short"] == 1, -1, 0))
-    df["sweep_depth_atr"] = np.where(
-        df["setup_long"] == 1, (prev_low - df["low"]) / (df["atr"] + 1e-9),
-        np.where(df["setup_short"] == 1, (df["high"] - prev_high) / (df["atr"] + 1e-9), 0.0)
+    df["bull_sweep"] = (df["low"] < df["prev_low_20"]) & (df["close"] > df["prev_low_20"]) & (df["lower_wick"] > 0.4)
+    df["bear_sweep"] = (df["high"] > df["prev_high_20"]) & (df["close"] < df["prev_high_20"]) & (df["upper_wick"] > 0.4)
+    df["sweep_depth"] = np.where(
+        df["bull_sweep"], (df["prev_low_20"] - df["low"]) / (df["atr"] + 1e-9),
+        np.where(df["bear_sweep"], (df["high"] - df["prev_high_20"]) / (df["atr"] + 1e-9), 0.0)
     )
-    df["wick_strength"] = np.where(df["setup_long"] == 1, df["lower_wick_ratio"], df["upper_wick_ratio"])
-    df["rsi_extreme"] = np.where(df["setup_long"] == 1, 100 - df["rsi"], df["rsi"])
-    df["risk_pct"] = (1.2 * df["atr"]) / df["close"]
-    return df
+    return df.dropna().reset_index(drop=True)
 
+# ================= MODEL TRAINING =================
+def train_model(symbol, tf):
+    df = fetch_candles(symbol, tf, TRAIN_CANDLES)
+    if df is None:
+        return None
+    df = add_features(df)
 
-def scanner_loop():
-    last_ts = None
-    send_telegram("<b>BTC 5m Liquidity Sweep Bot Started!</b>\nActive Market Filter: SL >= 0.25%")
+    highs, lows, closes, atrs = df["high"].values, df["low"].values, df["close"].values, df["atr"].values
+    bull, bear = df["bull_sweep"].values, df["bear_sweep"].values
+    idx, outcomes, dirs = [], [], []
+
+    for i in range(len(df) - 49):
+        s = 1 if bull[i] else (-1 if bear[i] else 0)
+        if s == 0:
+            continue
+        entry = closes[i]
+        sl_dist = max(atrs[i] * 1.2, abs(entry - (lows[i] if s == 1 else highs[i])) + atrs[i] * 0.2)
+        tp_dist = sl_dist * RR_TARGET
+        hit = 0
+        if s == 1:
+            sl, tp = entry - sl_dist, entry + tp_dist
+            for j in range(i + 1, i + 48):
+                if lows[j] <= sl: hit = 0; break
+                if highs[j] >= tp: hit = 1; break
+        else:
+            sl, tp = entry + sl_dist, entry - tp_dist
+            for j in range(i + 1, i + 48):
+                if highs[j] >= sl: hit = 0; break
+                if lows[j] <= tp: hit = 1; break
+        idx.append(i); outcomes.append(hit); dirs.append(s)
+
+    if len(idx) < 30:
+        return None
+
+    X = df.loc[idx, FEATURE_COLS].copy()
+    X["direction"] = dirs
+    y = np.array(outcomes)
+
+    model = HistGradientBoostingClassifier(
+        max_iter=150, max_depth=4, learning_rate=0.05,
+        min_samples_leaf=15, l2_regularization=0.5, random_state=42
+    )
+    model.fit(X, y)
+    print(f"✅ Trained {symbol} [{tf}] on {len(X)} sweeps")
+    return model
+
+# ================= BACKGROUND BOT LOOP =================
+def bot_loop():
+    models = {}
+    last_candle_time = {}
+    last_train_time = 0
 
     while True:
         try:
-            df = fetch_btc_5m(limit=400)
-            df = compute_features(df)
+            # Train / Retrain every 24h
+            if time.time() - last_train_time > RETRAIN_HOURS * 3600 or not models:
+                bot_status["state"] = "Training models..."
+                for sym, tf in TARGETS:
+                    m = train_model(sym, tf)
+                    if m is not None:
+                        models[(sym, tf)] = m
+                last_train_time = time.time()
+                bot_status["models_ready"] = len(models)
+                bot_status["state"] = "Running"
 
-            # iloc[-2] = sabse latest CLOSED 5m candle (iloc[-1] abhi chal rahi hoti hai)
-            row = df.iloc[-2]
-            candle_ts = row["timestamp"]
+                pairs_text = "\n".join([f"• {s} ({t})" for s, t in models.keys()])
+                send_telegram(
+                    f"🚀 <b>Multi-Coin Sweep Bot Live!</b>\n"
+                    f"AI Threshold: {int(THRESHOLD*100)}% | RR: 1:{RR_TARGET}\n\n"
+                    f"<b>Active Setups:</b>\n{pairs_text}"
+                )
 
-            if candle_ts != last_ts:
-                last_ts = candle_ts
-                is_setup = (row["setup_long"] == 1) or (row["setup_short"] == 1)
+            # Scan each pair
+            for (sym, tf), model in models.items():
+                df = fetch_candles(sym, tf, total=300)
+                if df is None:
+                    continue
+                df = add_features(df)
+                if len(df) < 5:
+                    continue
 
-                if is_setup and row["risk_pct"] >= MIN_SL_PCT:
-                    X = pd.DataFrame([row[FEATURES]])
-                    prob = float(MODEL.predict_proba(X)[0][1])
+                # Second-last candle = latest CLOSED candle
+                row = df.iloc[-2]
+                c_time = int(row["time"])
 
-                    if prob >= CONF_THRESHOLD:
-                        side = "LONG (Buy)" if row["setup_long"] == 1 else "SHORT (Sell)"
-                        tier = "A+ SNIPER" if prob >= 0.45 else "ACTIVE SETUP"
-                        news_info = get_news_sentiment(side)
+                if last_candle_time.get((sym, tf)) == c_time:
+                    continue
+                last_candle_time[(sym, tf)] = c_time
 
-                        msg = (
-                            f"<b>BTC/USDT 5m — {side}</b>\n"
-                            f"<b>Tier:</b> {tier}\n"
-                            f"<b>AI Confidence:</b> {prob*100:.1f}%\n"
-                            f"<b>Close Price:</b> ${row['close']:,.2f}\n"
-                            f"<b>Volatility (Ref SL):</b> {row['risk_pct']*100:.2f}%\n"
-                            f"<b>Candle (UTC):</b> {candle_ts}\n\n"
-                            f"<b>Live News Check:</b>\n{news_info}"
-                        )
-                        send_telegram(msg)
-                        print(f"[ALERT SENT] {candle_ts} | {side} | Conf: {prob*100:.1f}%")
+                s = 1 if row["bull_sweep"] else (-1 if row["bear_sweep"] else 0)
+                if s == 0:
+                    continue
+
+                X_live = pd.DataFrame([row[FEATURE_COLS].to_dict()])
+                X_live["direction"] = s
+                prob = float(model.predict_proba(X_live)[0, 1])
+
+                if prob >= THRESHOLD:
+                    entry = float(row["close"])
+                    atr = float(row["atr"])
+                    sl_dist = max(atr * 1.2, abs(entry - (row["low"] if s == 1 else row["high"])) + atr * 0.2)
+                    tp_dist = sl_dist * RR_TARGET
+
+                    if s == 1:
+                        side = "🟢 BUY (Bullish Sweep)"
+                        sl, tp = entry - sl_dist, entry + tp_dist
                     else:
-                        print(f"[SKIP] {candle_ts} | Setup found but low conf: {prob*100:.1f}%")
-                else:
-                    print(f"[SCAN] {candle_ts} | No active setup | SL%: {row['risk_pct']*100:.2f}%")
+                        side = "🔴 SELL (Bearish Sweep)"
+                        sl, tp = entry + sl_dist, entry - tp_dist
+
+                    msg = (
+                        f"⚡ <b>ICT LIQUIDITY SWEEP SIGNAL</b>\n\n"
+                        f"🪙 <b>Pair:</b> {sym} ({tf})\n"
+                        f"📊 <b>Type:</b> {side}\n"
+                        f"🤖 <b>AI Confidence:</b> {prob*100:.1f}%\n\n"
+                        f"🎯 <b>Entry:</b> {entry:.4f}\n"
+                        f"🛑 <b>Stop Loss:</b> {sl:.4f}\n"
+                        f"✅ <b>Take Profit (1:2):</b> {tp:.4f}"
+                    )
+                    send_telegram(msg)
+                    print(f"🚨 Alert sent: {sym} {tf} | Conf: {prob*100:.1f}%")
+
+            bot_status["last_scan"] = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
         except Exception as e:
-            print("Scanner Error:", e)
+            print(f"Loop Error: {e}")
 
-        time.sleep(20)
+        time.sleep(SCAN_INTERVAL_SEC)
 
+# ================= WEB SERVER (For Render & UptimeRobot) =================
+@app.route("/")
+def home():
+    return f"Multi-Coin Sweep Bot is {bot_status['state']} | Models: {bot_status['models_ready']} | Last Scan: {bot_status['last_scan']}", 200
 
 if __name__ == "__main__":
-    t = threading.Thread(target=scanner_loop, daemon=True)
+    t = threading.Thread(target=bot_loop, daemon=True)
     t.start()
-    port = int(os.getenv("PORT", "10000"))
+    port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
