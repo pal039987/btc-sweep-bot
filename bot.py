@@ -4,6 +4,7 @@ import threading
 import requests
 import numpy as np
 import pandas as pd
+import yfinance as yf
 from flask import Flask
 from sklearn.ensemble import HistGradientBoostingClassifier
 
@@ -11,7 +12,7 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "9286595654:AAGQcpSJxwlesIilIVg0io9CDDY6F5eHiS8")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "1914902631")
 
-# Top Performing Pairs & Timeframes from Backtest
+# Top Performing Pairs & Timeframes from Backtest (Crypto + Gold)
 TARGETS = [
     ("SOLUSDT", "1h"),
     ("ETHUSDT", "2h"),
@@ -19,10 +20,15 @@ TARGETS = [
     ("ETHUSDT", "4h"),
     ("SOLUSDT", "15m"),
     ("BTCUSDT", "1h"),
+    ("XAUUSD", "15m"),   # Gold (Yahoo Finance: GC=F)
 ]
 
+YFINANCE_MAP = {
+    "XAUUSD": "GC=F",
+}
+
 RR_TARGET = 2.0
-THRESHOLD = 0.55
+THRESHOLD = 0.60          # 60%+ AI Confidence Rule
 TRAIN_CANDLES = 3000      # Startup fast rakhne ke liye 3000 candles
 RETRAIN_HOURS = 24        # Har 24 ghante mein models fresh data par retrain honge
 SCAN_INTERVAL_SEC = 60    # Har 60 sec mein check karega ki nayi candle close hui ya nahi
@@ -51,7 +57,38 @@ def send_telegram(msg):
         print(f"Telegram Error: {e}")
 
 # ================= DATA FETCH =================
-def fetch_candles(symbol, interval, total=300):
+def fetch_yfinance_candles(ticker, interval, is_train=False):
+    period = "60d" if is_train else "10d"
+    try:
+        df = yf.download(ticker, period=period, interval=interval, progress=False)
+        if df.empty:
+            return None
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        df = df.reset_index()
+        dt_col = "Datetime" if "Datetime" in df.columns else "Date"
+        df = df.rename(columns={
+            dt_col: "datetime", "Open": "open", "High": "high",
+            "Low": "low", "Close": "close", "Volume": "volume"
+        })
+        df["datetime"] = pd.to_datetime(df["datetime"]).dt.tz_localize(None)
+        for col in ["open", "high", "low", "close", "volume"]:
+            df[col] = df[col].astype(float)
+        df["time"] = (df["datetime"].astype("int64") // 10**6)
+        df = df[["time", "open", "high", "low", "close", "volume", "datetime"]].dropna()
+        if len(df) < 250:
+            return None
+        return df.drop_duplicates("time").reset_index(drop=True)
+    except Exception as e:
+        print(f"YFinance error {ticker} {interval}: {e}")
+        return None
+
+def fetch_candles(symbol, interval, total=300, is_train=False):
+    # Route Gold / TradFi to Yahoo Finance
+    if symbol in YFINANCE_MAP:
+        return fetch_yfinance_candles(YFINANCE_MAP[symbol], interval, is_train=is_train)
+
+    # Route Crypto to Binance
     url = "https://data-api.binance.vision/api/v3/klines"
     all_data = []
     end_time = None
@@ -134,7 +171,7 @@ def add_features(df):
 
 # ================= MODEL TRAINING =================
 def train_model(symbol, tf):
-    df = fetch_candles(symbol, tf, TRAIN_CANDLES)
+    df = fetch_candles(symbol, tf, TRAIN_CANDLES, is_train=True)
     if df is None:
         return None
     df = add_features(df)
@@ -199,14 +236,14 @@ def bot_loop():
 
                 pairs_text = "\n".join([f"• {s} ({t})" for s, t in models.keys()])
                 send_telegram(
-                    f"🚀 <b>Multi-Coin Sweep Bot Live!</b>\n"
+                    f"🚀 <b>Multi-Asset Sweep Bot Live!</b>\n"
                     f"AI Threshold: {int(THRESHOLD*100)}% | RR: 1:{RR_TARGET}\n\n"
                     f"<b>Active Setups:</b>\n{pairs_text}"
                 )
 
             # Scan each pair
             for (sym, tf), model in models.items():
-                df = fetch_candles(sym, tf, total=300)
+                df = fetch_candles(sym, tf, total=300, is_train=False)
                 if df is None:
                     continue
                 df = add_features(df)
@@ -242,14 +279,15 @@ def bot_loop():
                         side = "🔴 SELL (Bearish Sweep)"
                         sl, tp = entry + sl_dist, entry - tp_dist
 
+                    decimals = 2 if sym == "XAUUSD" else 4
                     msg = (
                         f"⚡ <b>ICT LIQUIDITY SWEEP SIGNAL</b>\n\n"
                         f"🪙 <b>Pair:</b> {sym} ({tf})\n"
                         f"📊 <b>Type:</b> {side}\n"
                         f"🤖 <b>AI Confidence:</b> {prob*100:.1f}%\n\n"
-                        f"🎯 <b>Entry:</b> {entry:.4f}\n"
-                        f"🛑 <b>Stop Loss:</b> {sl:.4f}\n"
-                        f"✅ <b>Take Profit (1:2):</b> {tp:.4f}"
+                        f"🎯 <b>Entry:</b> {entry:.{decimals}f}\n"
+                        f"🛑 <b>Stop Loss:</b> {sl:.{decimals}f}\n"
+                        f"✅ <b>Take Profit (1:2):</b> {tp:.{decimals}f}"
                     )
                     send_telegram(msg)
                     print(f"🚨 Alert sent: {sym} {tf} | Conf: {prob*100:.1f}%")
@@ -263,7 +301,7 @@ def bot_loop():
 # ================= WEB SERVER (For Render & UptimeRobot) =================
 @app.route("/")
 def home():
-    return f"Multi-Coin Sweep Bot is {bot_status['state']} | Models: {bot_status['models_ready']} | Last Scan: {bot_status['last_scan']}", 200
+    return f"Multi-Asset Sweep Bot is {bot_status['state']} | Models: {bot_status['models_ready']} | Last Scan: {bot_status['last_scan']}", 200
 
 if __name__ == "__main__":
     t = threading.Thread(target=bot_loop, daemon=True)
