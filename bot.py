@@ -11,8 +11,8 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 # ================= CONFIG =================
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "9286595654:AAGQcpSJxwlesIilIVg0io9CDDY6F5eHiS8")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "1914902631")
+GSHEET_WEBHOOK_URL = os.getenv("GSHEET_WEBHOOK_URL", "https://script.google.com/macros/s/AKfycbz4ILiLspICsqhSVN9SBuRkWoSOejKRqwbaLdfQ2W5cGDMj27ZI2rnKmOW7cCocO375/exec")
 
-# Top Performing Pairs & Timeframes from Backtest (Crypto + Gold)
 TARGETS = [
     ("SOLUSDT", "1h"),
     ("ETHUSDT", "2h"),
@@ -28,10 +28,11 @@ YFINANCE_MAP = {
 }
 
 RR_TARGET = 2.0
-THRESHOLD = 0.60          # 60%+ AI Confidence Rule
-TRAIN_CANDLES = 3000      # Startup fast rakhne ke liye 3000 candles
-RETRAIN_HOURS = 24        # Har 24 ghante mein models fresh data par retrain honge
-SCAN_INTERVAL_SEC = 60    # Har 60 sec mein check karega ki nayi candle close hui ya nahi
+CRYPTO_THRESHOLD = 0.55   # BTC, ETH, SOL -> 55%+
+GOLD_THRESHOLD = 0.60     # XAUUSD (Gold) -> 60%+
+TRAIN_CANDLES = 3000
+RETRAIN_HOURS = 24
+SCAN_INTERVAL_SEC = 60
 
 FEATURE_COLS = [
     "rsi", "atr_ratio", "body_ratio", "upper_wick", "lower_wick", "vol_ratio",
@@ -39,22 +40,41 @@ FEATURE_COLS = [
 ]
 
 app = Flask(__name__)
-bot_status = {"state": "Starting...", "models_ready": 0, "last_scan": "Never"}
+bot_status = {"state": "Starting...", "models_ready": 0, "open_trades": 0, "last_scan": "Never"}
 
 # ================= TELEGRAM =================
 def send_telegram(msg):
     if not TELEGRAM_TOKEN or "YOUR_BOT_TOKEN" in TELEGRAM_TOKEN:
-        print("⚠️ Telegram token missing:", msg)
         return
     try:
         url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-        requests.post(url, json={
-            "chat_id": TELEGRAM_CHAT_ID,
-            "text": msg,
-            "parse_mode": "HTML"
-        }, timeout=10)
+        requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "HTML"}, timeout=10)
     except Exception as e:
         print(f"Telegram Error: {e}")
+
+# ================= GOOGLE SHEETS SYNC =================
+def gsheet_post(payload):
+    if not GSHEET_WEBHOOK_URL or "PASTE_YOUR" in GSHEET_WEBHOOK_URL:
+        return
+    try:
+        requests.post(GSHEET_WEBHOOK_URL, json=payload, timeout=15)
+    except Exception as e:
+        print(f"GSheet Post Error: {e}")
+
+def load_open_trades_from_sheet():
+    if not GSHEET_WEBHOOK_URL or "PASTE_YOUR" in GSHEET_WEBHOOK_URL:
+        return []
+    try:
+        r = requests.get(GSHEET_WEBHOOK_URL, timeout=15)
+        if r.status_code == 200:
+            trades = r.json()
+            for t in trades:
+                t["be_triggered"] = (abs(t["current_sl"] - t["entry"]) < 1e-6)
+            print(f"📥 Loaded {len(trades)} open trades from Google Sheet")
+            return trades
+    except Exception as e:
+        print(f"GSheet Load Error: {e}")
+    return []
 
 # ================= DATA FETCH =================
 def fetch_yfinance_candles(ticker, interval, is_train=False):
@@ -76,23 +96,18 @@ def fetch_yfinance_candles(ticker, interval, is_train=False):
             df[col] = df[col].astype(float)
         df["time"] = (df["datetime"].astype("int64") // 10**6)
         df = df[["time", "open", "high", "low", "close", "volume", "datetime"]].dropna()
-        if len(df) < 250:
-            return None
-        return df.drop_duplicates("time").reset_index(drop=True)
+        return df.drop_duplicates("time").reset_index(drop=True) if len(df) >= 250 else None
     except Exception as e:
         print(f"YFinance error {ticker} {interval}: {e}")
         return None
 
 def fetch_candles(symbol, interval, total=300, is_train=False):
-    # Route Gold / TradFi to Yahoo Finance
     if symbol in YFINANCE_MAP:
         return fetch_yfinance_candles(YFINANCE_MAP[symbol], interval, is_train=is_train)
 
-    # Route Crypto to Binance
     url = "https://data-api.binance.vision/api/v3/klines"
     all_data = []
     end_time = None
-
     while len(all_data) < total:
         limit = min(1000, total - len(all_data))
         params = {"symbol": symbol, "interval": interval, "limit": limit}
@@ -125,6 +140,23 @@ def fetch_candles(symbol, interval, total=300, is_train=False):
         df[col] = df[col].astype(float)
     df["datetime"] = pd.to_datetime(df["time"], unit="ms")
     return df.drop_duplicates("time").reset_index(drop=True)
+
+def get_live_price(symbol):
+    try:
+        if symbol in YFINANCE_MAP:
+            df = yf.download(YFINANCE_MAP[symbol], period="1d", interval="1m", progress=False)
+            if df.empty:
+                return None
+            if isinstance(df.columns, pd.MultiIndex):
+                df.columns = df.columns.get_level_values(0)
+            return float(df["Close"].iloc[-1])
+        else:
+            r = requests.get("https://data-api.binance.vision/api/v3/ticker/price", params={"symbol": symbol}, timeout=10)
+            if r.status_code == 200:
+                return float(r.json()["price"])
+    except Exception as e:
+        print(f"Live price error {symbol}: {e}")
+    return None
 
 # ================= FEATURES =================
 def add_features(df):
@@ -215,15 +247,90 @@ def train_model(symbol, tf):
     print(f"✅ Trained {symbol} [{tf}] on {len(X)} sweeps")
     return model
 
+# ================= OPEN TRADE TRACKER (TP / SL / 1:1 TRAILING SL) =================
+def check_open_trades(open_trades):
+    still_open = []
+    for t in open_trades:
+        price = get_live_price(t["pair"])
+        if price is None:
+            still_open.append(t)
+            continue
+
+        is_buy = (t["side"] == "BUY")
+        risk = abs(t["entry"] - t["initial_sl"])
+        be_trigger_price = (t["entry"] + risk) if is_buy else (t["entry"] - risk)
+        decimals = 2 if t["pair"] == "XAUUSD" else 4
+        now_str = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+
+        # 1. Check 1:1 Trailing SL (Move SL to Breakeven)
+        if not t["be_triggered"]:
+            if (is_buy and price >= be_trigger_price) or (not is_buy and price <= be_trigger_price):
+                t["be_triggered"] = True
+                t["current_sl"] = t["entry"]
+                gsheet_post({
+                    "action": "update",
+                    "trade_id": t["trade_id"],
+                    "current_sl": round(t["current_sl"], decimals),
+                    "status": "OPEN",
+                    "result_r": 0
+                })
+                send_telegram(
+                    f"🛡️ <b>TRAILING SL ACTIVATED (1:1 Hit)</b>\n"
+                    f"🪙 <b>Pair:</b> {t['pair']} ({t['tf']})\n"
+                    f"🔒 <b>SL Moved to Breakeven:</b> {t['entry']:.{decimals}f}"
+                )
+
+        # 2. Check TP Hit
+        if (is_buy and price >= t["tp"]) or (not is_buy and price <= t["tp"]):
+            gsheet_post({
+                "action": "update",
+                "trade_id": t["trade_id"],
+                "current_sl": round(t["current_sl"], decimals),
+                "status": "WIN",
+                "result_r": RR_TARGET,
+                "closed_at": now_str
+            })
+            send_telegram(
+                f"✅ <b>TP HIT (+{RR_TARGET}R)</b>\n"
+                f"🪙 <b>Pair:</b> {t['pair']} ({t['tf']}) | {t['side']}\n"
+                f"🎯 <b>Closed at:</b> {price:.{decimals}f}"
+            )
+            continue
+
+        # 3. Check SL / Breakeven Hit
+        if (is_buy and price <= t["current_sl"]) or (not is_buy and price >= t["current_sl"]):
+            status = "BREAKEVEN" if t["be_triggered"] else "LOSS"
+            res_r = 0.0 if t["be_triggered"] else -1.0
+            emoji = "🟡" if t["be_triggered"] else "🛑"
+            gsheet_post({
+                "action": "update",
+                "trade_id": t["trade_id"],
+                "current_sl": round(t["current_sl"], decimals),
+                "status": status,
+                "result_r": res_r,
+                "closed_at": now_str
+            })
+            send_telegram(
+                f"{emoji} <b>{status} HIT ({res_r:+.1f}R)</b>\n"
+                f"🪙 <b>Pair:</b> {t['pair']} ({t['tf']}) | {t['side']}\n"
+                f"📍 <b>Closed at:</b> {price:.{decimals}f}"
+            )
+            continue
+
+        still_open.append(t)
+
+    return still_open
+
 # ================= BACKGROUND BOT LOOP =================
 def bot_loop():
     models = {}
     last_candle_time = {}
     last_train_time = 0
+    open_trades = load_open_trades_from_sheet()
 
     while True:
         try:
-            # Train / Retrain every 24h
+            # 1. Train / Retrain every 24h
             if time.time() - last_train_time > RETRAIN_HOURS * 3600 or not models:
                 bot_status["state"] = "Training models..."
                 for sym, tf in TARGETS:
@@ -237,11 +344,17 @@ def bot_loop():
                 pairs_text = "\n".join([f"• {s} ({t})" for s, t in models.keys()])
                 send_telegram(
                     f"🚀 <b>Multi-Asset Sweep Bot Live!</b>\n"
-                    f"AI Threshold: {int(THRESHOLD*100)}% | RR: 1:{RR_TARGET}\n\n"
+                    f"Crypto: {int(CRYPTO_THRESHOLD*100)}% | Gold: {int(GOLD_THRESHOLD*100)}% | RR: 1:{RR_TARGET}\n"
+                    f"📊 Google Sheet Logger + 1:1 Trailing SL Active\n\n"
                     f"<b>Active Setups:</b>\n{pairs_text}"
                 )
 
-            # Scan each pair
+            # 2. Track Open Trades (TP / SL / Trailing SL)
+            if open_trades:
+                open_trades = check_open_trades(open_trades)
+                bot_status["open_trades"] = len(open_trades)
+
+            # 3. Scan for New Signals
             for (sym, tf), model in models.items():
                 df = fetch_candles(sym, tf, total=300, is_train=False)
                 if df is None:
@@ -250,7 +363,6 @@ def bot_loop():
                 if len(df) < 5:
                     continue
 
-                # Second-last candle = latest CLOSED candle
                 row = df.iloc[-2]
                 c_time = int(row["time"])
 
@@ -266,31 +378,66 @@ def bot_loop():
                 X_live["direction"] = s
                 prob = float(model.predict_proba(X_live)[0, 1])
 
-                if prob >= THRESHOLD:
+                req_threshold = GOLD_THRESHOLD if sym == "XAUUSD" else CRYPTO_THRESHOLD
+
+                if prob >= req_threshold:
                     entry = float(row["close"])
                     atr = float(row["atr"])
                     sl_dist = max(atr * 1.2, abs(entry - (row["low"] if s == 1 else row["high"])) + atr * 0.2)
                     tp_dist = sl_dist * RR_TARGET
 
                     if s == 1:
-                        side = "🟢 BUY (Bullish Sweep)"
+                        side_str = "BUY"
+                        side_label = "🟢 BUY (Bullish Sweep)"
                         sl, tp = entry - sl_dist, entry + tp_dist
                     else:
-                        side = "🔴 SELL (Bearish Sweep)"
+                        side_str = "SELL"
+                        side_label = "🔴 SELL (Bearish Sweep)"
                         sl, tp = entry + sl_dist, entry - tp_dist
 
                     decimals = 2 if sym == "XAUUSD" else 4
+                    trade_id = f"{sym}_{tf}_{int(time.time())}"
+                    now_str = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+
+                    # Log to Google Sheet & Track in Memory
+                    gsheet_post({
+                        "action": "open",
+                        "trade_id": trade_id,
+                        "date": now_str,
+                        "pair": sym,
+                        "tf": tf,
+                        "side": side_str,
+                        "conf": round(prob * 100, 1),
+                        "entry": round(entry, decimals),
+                        "sl": round(sl, decimals),
+                        "tp": round(tp, decimals)
+                    })
+
+                    open_trades.append({
+                        "trade_id": trade_id,
+                        "pair": sym,
+                        "tf": tf,
+                        "side": side_str,
+                        "entry": entry,
+                        "initial_sl": sl,
+                        "current_sl": sl,
+                        "tp": tp,
+                        "be_triggered": False
+                    })
+                    bot_status["open_trades"] = len(open_trades)
+
                     msg = (
                         f"⚡ <b>ICT LIQUIDITY SWEEP SIGNAL</b>\n\n"
                         f"🪙 <b>Pair:</b> {sym} ({tf})\n"
-                        f"📊 <b>Type:</b> {side}\n"
+                        f"📊 <b>Type:</b> {side_label}\n"
                         f"🤖 <b>AI Confidence:</b> {prob*100:.1f}%\n\n"
                         f"🎯 <b>Entry:</b> {entry:.{decimals}f}\n"
                         f"🛑 <b>Stop Loss:</b> {sl:.{decimals}f}\n"
-                        f"✅ <b>Take Profit (1:2):</b> {tp:.{decimals}f}"
+                        f"✅ <b>Take Profit (1:2):</b> {tp:.{decimals}f}\n"
+                        f"🛡️ <b>Trailing SL:</b> Moves to BE at 1:1"
                     )
                     send_telegram(msg)
-                    print(f"🚨 Alert sent: {sym} {tf} | Conf: {prob*100:.1f}%")
+                    print(f"🚨 Alert & Sheet logged: {sym} {tf} | Conf: {prob*100:.1f}%")
 
             bot_status["last_scan"] = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
         except Exception as e:
@@ -298,10 +445,15 @@ def bot_loop():
 
         time.sleep(SCAN_INTERVAL_SEC)
 
-# ================= WEB SERVER (For Render & UptimeRobot) =================
+# ================= WEB SERVER =================
 @app.route("/")
 def home():
-    return f"Multi-Asset Sweep Bot is {bot_status['state']} | Models: {bot_status['models_ready']} | Last Scan: {bot_status['last_scan']}", 200
+    return (
+        f"Multi-Asset Sweep Bot is {bot_status['state']} | "
+        f"Models: {bot_status['models_ready']} | "
+        f"Open Trades: {bot_status['open_trades']} | "
+        f"Last Scan: {bot_status['last_scan']}"
+    ), 200
 
 if __name__ == "__main__":
     t = threading.Thread(target=bot_loop, daemon=True)
